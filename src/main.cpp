@@ -9,7 +9,7 @@
 #define LORA_TX_PIN 17
 #define LORA_RX_PIN 16
 
-// Instância do módulo LoRa com referência correta ao Serial1
+// Instância do módulo LoRa com referência correta ao Serial1 ...
 LoRa_E22 e22ttl(&LORA_UART);
 
 void setup_lora() {
