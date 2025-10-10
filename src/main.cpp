@@ -205,16 +205,19 @@ void sender_task(void *pvParameters) {
   for (;;) {
     if (xQueueReceive(canQueue, &msg, portMAX_DELAY) != pdTRUE) continue;
 
-    String collection = "users/szBGZxOl3qgOL0MimGtrJAqwa6r1/maquinas/tractor1";
-    String docId;
+    // ID do usuário e da máquina (fixos para simplificar)
+    String user_id = "szBGZxOl3qgOL0MimGtrJAqwa6r1";
+    String machine_id = "tractor1";
 
-    if (msg.id == 0x18FEF400) docId = "fuel_main";
-    else if (msg.id == 0x18FEF500) docId = "temperature";
-    else if (msg.id == 0x18FEF600) docId = "spray_liters";
-    else if (msg.id == 0x18FEF700) docId = "seed_count";
-    else if (msg.id == 0x18F00400) docId = "speed";
+    // Nome da coleção principal conforme o tipo de mensagem
+    String collection;
+    if (msg.id == 0x18FEF400) collection = "fuel_main";
+    else if (msg.id == 0x18FEF500) collection = "temperature";
+    else if (msg.id == 0x18FEF600) collection = "spray_liters";
+    else if (msg.id == 0x18FEF700) collection = "seed_count";
+    else if (msg.id == 0x18F00400) collection = "speed";
+    else continue;
 
-    if (docId.length() == 0) continue;
     if (!(WiFi.status() == WL_CONNECTED && app.ready())) continue;
 
     int value = 0;
@@ -226,24 +229,26 @@ void sender_task(void *pvParameters) {
       case 0x18F00400: value = msg.data[3]; break;
     }
 
-    // Monta Document usando os tipos em Values.h
+    // Documento com campos unificados (estrutura achatada)
     Document<Values::Value> bodyDoc;
+    bodyDoc.add("user_id", Values::Value(Values::StringValue(user_id)));
+    bodyDoc.add("machine_id", Values::Value(Values::StringValue(machine_id)));
     bodyDoc.add("timestamp", Values::Value(Values::StringValue(getTimestamp())));
-    bodyDoc.add("value", Values::Value(Values::StringValue(String(value)))); // evita IntegerValue bug
+    bodyDoc.add("value", Values::Value(Values::StringValue(String(value))));
 
-    // Constrói parent (projectId, databaseId) — NÃO chamar parent.setDocPath aqui
+    // Cria o parent padrão (não mexe no app nem autenticação)
     Firestore::Parent parent(FIREBASE_PROJECT_ID, "(default)");
-
-    // documentPath esperado pela API pública: "colecao/documentId"
-    String documentPath = collection + "/" + docId;
-
-    // mask vazio -> retorna todos os campos
     DocumentMask mask;
 
-    // Use a API pública createDocument (faz o resolve interno e chama createDoc protegido)
+    // Novo caminho: coleção principal sem níveis extras
+    // (Firestore criará docId automaticamente)
+    String documentPath = collection;
+
+    // Cria documento (auto ID)
     String resp = Documents.createDocument(aClient, parent, documentPath, mask, bodyDoc);
 
-    Serial.printf("📤 Enviado para Firestore (%s/%s): value=%d resp=%s\n", collection.c_str(), docId.c_str(), value, resp.c_str());
+    Serial.printf("📤 Enviado para Firestore (%s): user=%s machine=%s value=%d resp=%s\n",
+                  collection.c_str(), user_id.c_str(), machine_id.c_str(), value, resp.c_str());
   }
 }
 
