@@ -1,11 +1,17 @@
 #ifndef FIRE_BASE_H
 #define FIRE_BASE_H
 
-// INFORMAÇÕES DO SEU PROJETO FIREBASE (PREENCHA AQUI!)
-#define API_KEY "AIzaSyCwAsPngnC5jHJM1mYxZpxhMC48qVonDX0"
+/*
+//#define API_KEY "AIzaSyCwAsPngnC5jHJM1mYxZpxhMC48qVonDX0"
 #define USER_EMAIL "alantrento@alan.mail.com"
 #define USER_PASSWORD "Alan12345"
-#define DATABASE_URL "https://j1939-lora-default-rtdb.firebaseio.com/"
+//#define FIRESTORE_URL  "https://j1939-lora-default-rtdb.firebaseio.com/"
+#define FIRESTORE_URL "https://firestore.googleapis.com/v1/projects/j1939-lora/databases/(default)/documents"
+*/
+
+#define FIREBASE_PROJECT_ID "j1939-lora" 
+#define FIREBASE_CLIENT_EMAIL "firebase-adminsdk-fbsvc@j1939-lora.iam.gserviceaccount.com"
+const char PRIVATE_KEY[] PROGMEM ="-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC/yKGCr3Bou28f\n4mFS/LJo9v1pHhKrvvGsuxG4e1eN7O0iq+/aC1/W6ubZl7lHae5JeXvh6yeQWzJ8\nl/iwVfdhVrDUWOwp1sJSs+psu8N+DTJcUt8pqbMyo3MFI3TCh5p91gu4rN1Zs+6p\nBrSMWHequnF0Vuk1l7a1a/3+O0GJj3xwsQgZHXXgCgH8L/ngFgrzUzVdCgAnkX0C\nxzGfpd0ogBpg3i9XOrzZr3OVuGDs8IBrzQ9iNltHW1OyEmM8eRtDSx128iFEWw0G\n3bWOSp8UdAolWgPEvK1LNH51KtLRBmk2L0KZDZzAogf021LqQdZpUB+Ue+fNpgNb\n8Fepn7lnAgMBAAECggEAW0LLqHZ3lT7sCE4fZfAdrdkqiWToGZYJRtrV+eWnqj++\nMCuFPUsAVjL9mzmZzyPXYltO2hiegREEm0lt6+tchpNMHiAacWZinhxDR26p/kel\nWU2OKDM6tLQWvbE7lH4WxB6hAUYxJsh6nzAzpj1K5JFH/8aDvx7ssLQs71efPieW\n6O81qiRDH4w6wOTK8UgMwVRhP0Hxug3F1zlAOB1Rpv6uj7UjvklrKfsJlwmy0Que\nfIGNMXknzXyv3IEmtUSyYXsE7wyi/puoOlWPr/TkP/m/5bSQ3+t+uSMwmCBDau8+\nEPoeO+gPg5YBlvKuO9A7LDk7yOq5pnXpDfLJmQejQQKBgQD6YDtm1KJCilGfkO1k\no3rFitJmQwr94APk6nHNPmrZez6wv+n8z6jJ8xZO1MmIiNBwOyNqVsoK5oSk7Fgc\nl7DpaAGPjzol+9ox4sHE/FdJraYBH6MlokCcbXFeqYpdwf6mJ1Qg0jm/R9dNZYLL\nSEObURX3RRq0i6zkJpbFcck88QKBgQDEF3gFoj4uqEov1+6bsDHi14a28BJ43S/7\nUKMVumozVaX5ZQgy1G2J/0F+T6hALV5wCP9UrAR2SALZ+Ul+S8VCRdOCGa5YFPJY\nHLCqs18+tI8Gg9B1QUO/hzWOpx+VKWh0GpfTf0spC4lcTGzk9oHXw6gbMO/uLdUS\nojdo6bI71wKBgEHQR+0I2boZ98i05OH+YwhILHQ7DUmcuAlVYyKrVJTkY588YzpU\nL68eGfAQ2QTtybSmpvGN7MAexiFACw1BBnzkHPzqjkNrx3gzffHUzvEMF0XWViFP\nXCKCVjmm4TsyAkkUr3WNLSbNsJekplPfI/5QuzBrVtC8om66gglWlqpRAoGBAKgs\n9JvoVOpRHSdBS3wtNeu2KuyUo1MTaIZi1yvYcCLMzwdAtjJZ7ARRbks1aDh6cKcn\noExvJ3iGNCPb4EM4GtrG5iqLefJDLMGTAZW1NvehhZTx0gPuUHtgK/fHr5ePJu2E\nrTgP0VdHdKw7Q51vKVbykCeZ5fzhQ/+yLlGFNH6LAoGBAJbEuB8WS8G0LXCrlBbp\n+EqdnLcnLt2w64SOOGDD6LC/guiCMjhu6Hou5vmJffiIJdKqknm2xek9ED87XRGq\nCJKL60WSqGdeW84dq4H5lvnsQsSBHpUHRr8mTuHRSHKwvmuFp5zoweagTvmlmz7J\nqJjNX6hMJtVi+EU7F03GdjbZ\n-----END PRIVATE KEY-----\n";
 
 // Defina um nome único para esta máquina
 #define ID_DA_MAQUINA "TRATOR_001" 

@@ -2,29 +2,55 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "LoRa_E22.h"
-#include <WiFi.h>         // Biblioteca de WiFi 
-#include <ArduinoJson.h>  // ajuda na montagem do JSON
+#include <WiFi.h>
+#include <ArduinoJson.h>
 #include <WiFiClientSecure.h>
-#define ENABLE_USER_AUTH
-#define ENABLE_DATABASE
-#include "wifi_config.h" 
+#define ENABLE_SERVICE_AUTH
+#define ENABLE_FIRESTORE
+#include "wifi_config.h"
 #include <FirebaseClient.h>
 #include "ExampleFunctions.h"
-#include "Fire_Base.h"
 #include <time.h>
+#include <Fire_Base.h>
+#include <FirebaseJson.h>
 
+// ===================================================================
+// Declarações das Funções (Protótipos)
+// ===================================================================
+
+// --- Funções Principais e de Callback ---
+String getTimestamp();
+void processData(AsyncResult &aResult);
+static void asyncCB(AsyncResult &r);
+
+// --- Tarefas (Tasks) do FreeRTOS ---
+void sender_task(void *pvParameters);
+void lora_receive_task(void*);
+void wifi_task(void *pvParameters);
+
+// --- Funções de Configuração e Inicialização ---
+void connect_wifi();
+void setup_lora();
+void setup_firebase();
+
+// --- Funções Utilitárias de Baixo Nível (Estáticas) ---
+static uint16_t crc16_ccitt_false(const uint8_t* data, size_t len);
+static int slip_decode(const uint8_t* in, size_t in_len, uint8_t* out, size_t out_max);
+static void print_can_frame(uint32_t id, uint8_t dlc, const uint8_t* data);
+static void process_payload(const uint8_t* raw, size_t len);
+
+
+ServiceAuth sa_auth(FIREBASE_CLIENT_EMAIL, FIREBASE_PROJECT_ID, PRIVATE_KEY, 3000 /* expire period in seconds (<= 3600) */);
 FirebaseApp app;
-RealtimeDatabase Database;
-
-UserAuth user_auth(API_KEY, USER_EMAIL, USER_PASSWORD, 3000);
-// cria o cliente SSL definido pelo header de utilidades
 SSL_CLIENT ssl_client;
 
-// cria o cliente assíncrono com o SSL dentro
 using AsyncClient = AsyncClientClass;
 AsyncClient aClient(ssl_client);
 
-AsyncResult databaseResult;
+Firestore::Documents Documents;
+
+AsyncResult firestoreResult;
+
 
 // ==== UART E220 ====
 #define LORA_UART  Serial1
@@ -97,68 +123,6 @@ static void print_can_frame(uint32_t id, uint8_t dlc, const uint8_t* data) {
   Serial.println();
 }
 
-uint32_t getLastPk(String sensorPath) {
-  String uid = app.getUid().c_str();
-  String path = "users/" + uid + "/maquinas/tractor1/" + sensorPath;
-
-  AsyncResult result;
-  Database.get(aClient, path.c_str(), result, asyncCB);
-
-  Serial.printf("📡 Buscando último PK em: %s\n", path.c_str());
-
-  while (!result.available() && !result.isError()) {
-    app.loop();
-    Database.loop();
-    delay(10);
-  }
-
-  if (result.isError()) {
-    Serial.printf("⚠️ Erro ao buscar PK: %s\n", result.error().message().c_str());
-    return 1;
-  }
-
-  if (!result.available() || !result.c_str() || strlen(result.c_str()) == 0) {
-    Serial.println("ℹ️ Nenhum dado encontrado, iniciando em 1");
-    return 1;
-  }
-
-  Serial.printf("📥 JSON recebido: %s\n", result.c_str());
-
-  // Extrai JSON do formato SSE ("event: put\ndata: {JSON}")
-  String fullStr = result.c_str();
-  int dataPos = fullStr.indexOf("data: ");
-  if (dataPos == -1) {
-    Serial.println("⚠️ Formato SSE inválido, iniciando em 1");
-    return 1;
-  }
-  dataPos += 6; // Pula "data: "
-  String jsonStr = fullStr.substring(dataPos);
-  jsonStr.trim(); // Remove \n e espaços
-
-  JsonDocument doc;
-  if (deserializeJson(doc, jsonStr) != DeserializationError::Ok) {
-    Serial.println("⚠️ Erro ao parsear JSON extraído, iniciando em 1");
-    return 1;
-  }
-
-  uint32_t lastPk = 0;
-  for (JsonVariant elem : doc.as<JsonArray>()) {
-    if (!elem.isNull() && elem.is<JsonObject>()) {
-      uint32_t currentPk = elem["pk"].as<uint32_t>();
-      if (currentPk > lastPk) {
-        lastPk = currentPk;
-      }
-    }
-  }
-
-  if (lastPk == 0) {
-    Serial.println("ℹ️ Nenhum PK válido encontrado, iniciando em 1");
-    return 1;
-  }
-
-  return lastPk + 1;
-}
-
 String getTimestamp() {
   time_t now;
   time(&now);
@@ -223,74 +187,66 @@ static void process_payload(const uint8_t* raw, size_t len) {
   }
 }
 
-// --------------------------------------------------
-// sender_task: consome a fila e envia para o Firebase
-// --------------------------------------------------
+// ============================================================
+// CALLBACK FIRESTORE
+// ============================================================
+void processData(AsyncResult &aResult) {
+  if (!aResult.isResult()) return;
+  if (aResult.isError()) {
+    Serial.printf("🔥 Firestore erro: %s (code %d)\n", aResult.error().message().c_str(), aResult.error().code());
+  }
+  if (aResult.available()) {
+    Serial.printf("✅ Firestore resposta: %s\n", aResult.c_str());
+  }
+}
+
 void sender_task(void *pvParameters) {
   CanMessage msg;
   for (;;) {
-    if (xQueueReceive(canQueue, &msg, portMAX_DELAY) == pdTRUE) {
-      String uid = app.getUid().c_str();  
-      String basePath = "users/" + uid + "/maquinas/tractor1/";
-      String sensorPath;
+    if (xQueueReceive(canQueue, &msg, portMAX_DELAY) != pdTRUE) continue;
 
-      if (msg.id == 0x18FEF400) {
-        sensorPath = basePath + "fuel_main";
-      } else if (msg.id == 0x18FEF500) {
-        sensorPath = basePath + "temperature";
-      } else if (msg.id == 0x18FEF600) {
-        sensorPath = basePath + "spray_liters";
-      } else if (msg.id == 0x18FEF700) {
-        sensorPath = basePath + "seed_count";
-      } else if (msg.id == 0x18F00400) {
-        sensorPath = basePath + "speed";
-        Serial.printf("🛠️ Processando speed (ID=0x18F00400): sensorPath=%s\n", sensorPath.c_str());
-      }
+    String collection = "users/szBGZxOl3qgOL0MimGtrJAqwa6r1/maquinas/tractor1";
+    String docId;
 
-      if (sensorPath.length() > 0) {
-        if (WiFi.status() == WL_CONNECTED && app.ready()) {
-          JsonDocument doc;
-          doc["timestamp"] = getTimestamp();
-          int value = 0;
+    if (msg.id == 0x18FEF400) docId = "fuel_main";
+    else if (msg.id == 0x18FEF500) docId = "temperature";
+    else if (msg.id == 0x18FEF600) docId = "spray_liters";
+    else if (msg.id == 0x18FEF700) docId = "seed_count";
+    else if (msg.id == 0x18F00400) docId = "speed";
 
-          switch (msg.id) {
-            case 0x18FEF400:  // fuel_main (%)
-              value = msg.data[3];
-              break;
+    if (docId.length() == 0) continue;
+    if (!(WiFi.status() == WL_CONNECTED && app.ready())) continue;
 
-            case 0x18FEF500:  // ambient temperature (°C)
-              value = msg.data[3];
-              break;
-
-            case 0x18FEF600:  // spray liters (16 bits)
-              value = (msg.data[3] << 8) | msg.data[4];
-              break;
-
-            case 0x18FEF700:  // seed count (16 bits)
-              value = (msg.data[3] << 8) | msg.data[4];
-              break;
-
-            case 0x18F00400:  // speed (km/h * 100 → usa 2 bytes)
-              value = msg.data[3];  
-              Serial.printf("🛠️ Valor capturado para speed: %d (=> %.1f km/h)\n", value, value / 10.0);
-              break;
-          }
-
-          doc["value"] = value;
-
-          String body;
-          serializeJson(doc, body);
-          object_t bodyObj(body.c_str());
-
-          Database.push(aClient, sensorPath.c_str(), bodyObj, asyncCB);
-          Serial.printf("📤 Enviado JSON em %s → %s\n", sensorPath.c_str(), body.c_str());
-        } else {
-          Serial.println("⚠️ Não conectado ao Firebase (WiFi/app) — descartando ou tentando depois");
-        }
-      }
+    int value = 0;
+    switch (msg.id) {
+      case 0x18FEF400: value = msg.data[3]; break;
+      case 0x18FEF500: value = msg.data[3]; break;
+      case 0x18FEF600: value = (msg.data[3] << 8) | msg.data[4]; break;
+      case 0x18FEF700: value = (msg.data[3] << 8) | msg.data[4]; break;
+      case 0x18F00400: value = msg.data[3]; break;
     }
+
+    // Monta Document usando os tipos em Values.h
+    Document<Values::Value> bodyDoc;
+    bodyDoc.add("timestamp", Values::Value(Values::StringValue(getTimestamp())));
+    bodyDoc.add("value", Values::Value(Values::StringValue(String(value)))); // evita IntegerValue bug
+
+    // Constrói parent (projectId, databaseId) — NÃO chamar parent.setDocPath aqui
+    Firestore::Parent parent(FIREBASE_PROJECT_ID, "(default)");
+
+    // documentPath esperado pela API pública: "colecao/documentId"
+    String documentPath = collection + "/" + docId;
+
+    // mask vazio -> retorna todos os campos
+    DocumentMask mask;
+
+    // Use a API pública createDocument (faz o resolve interno e chama createDoc protegido)
+    String resp = Documents.createDocument(aClient, parent, documentPath, mask, bodyDoc);
+
+    Serial.printf("📤 Enviado para Firestore (%s/%s): value=%d resp=%s\n", collection.c_str(), docId.c_str(), value, resp.c_str());
   }
 }
+
 
 void lora_receive_task(void*) {
   static uint8_t slip_buf[RX_SLIP_BUF];
@@ -383,22 +339,27 @@ void connect_wifi() {
   }
 }
 
+// ============================================================
+// CONFIGURA FIREBASE (setup_firebase)
+// ============================================================
 void setup_firebase() {
-  Serial.println("🔗 Conectando ao Firebase...");
+  Serial.println("🔗 Conectando ao Firestore...");
 
   set_ssl_client_insecure_and_buffer(ssl_client);
 
-  initializeApp(aClient, app, getAuth(user_auth), auth_debug_print, "🔐 authTask");
-  app.getApp<RealtimeDatabase>(Database);
-  Database.url(DATABASE_URL);
+  // Define o tempo antes da autenticação (obrigatório com ServiceAuth)
+  app.setTime(get_ntp_time());
+
+  initializeApp(aClient, app, getAuth(sa_auth), auth_debug_print, "🔐 authTask");
 
   while (!app.ready()) {
     app.loop();
-    Database.loop();
     delay(10);
   }
 
-  Serial.println("✅ Firebase conectado!");
+  app.getApp<Firestore::Documents>(Documents);
+
+  Serial.println("✅ Firestore pronto!");
 }
 
 void setup() {
@@ -408,10 +369,11 @@ void setup() {
   setup_firebase();
   setup_lora();
   //configTime(-10800, 0, "a.st1.ntp.br", "b.st1.ntp.br", "pool.ntp.org");
-  configTime(-54000, 0, "a.st1.ntp.br", "b.st1.ntp.br", "pool.ntp.org");
   Serial.println("⏳ Aguardando sincronização NTP...");
   setenv("TZ", "America/Sao_Paulo", 1); // timezone humana
   tzset();
+   configTime(-54000, 0, "a.st1.ntp.br", "b.st1.ntp.br", "pool.ntp.org");
+
   // Aguarda sincronização NTP
   time_t now = 0;
   int retries = 0;
@@ -439,12 +401,11 @@ void setup() {
   xTaskCreatePinnedToCore(lora_receive_task, "LoRaRX", 12288, NULL, 1, NULL, 1);
 
   // Task de envio (consome a fila e manda para Firebase)
-  xTaskCreatePinnedToCore(sender_task, "Sender", 8192, NULL, 1, NULL, 1);
+  xTaskCreatePinnedToCore(sender_task, "Sender", 10240, NULL, 1, NULL, 1);
 }
 
 
 void loop() {
   app.loop();
-  Database.loop();
 }
 
