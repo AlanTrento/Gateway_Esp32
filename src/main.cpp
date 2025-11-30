@@ -13,6 +13,14 @@
 #include <time.h>
 #include <Fire_Base.h>
 #include <FirebaseJson.h>
+#include <map>
+
+// ===================================================================
+// Cache para último valor enviado por tipo de mensagem
+// ===================================================================
+std::map<uint32_t, int> lastSentValues;
+std::map<uint32_t, unsigned long> lastForcedSendTime;  // Tempo do último envio forçado por ID
+const unsigned long FORCE_SEND_INTERVAL = 30000;  // 30 segundos em milissegundos
 
 // ===================================================================
 // Declarações das Funções (Protótipos)
@@ -128,12 +136,12 @@ String getTimestamp() {
   time(&now);
 
   struct tm timeinfo;
-  localtime_r(&now, &timeinfo);  // Usa localtime_r para respeitar o fuso horário
+  gmtime_r(&now, &timeinfo);  // Use GMT/UTC time
 
   char buffer[25];
-  strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &timeinfo);
+  strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
 
-  return String(buffer);  // Ex.: "2025-09-17 01:11:02" em BRT
+  return String(buffer);  // Ex.: "2025-09-17T01:11:02Z" in UTC
 }
 
 // --------------------------------------------------
@@ -229,12 +237,39 @@ void sender_task(void *pvParameters) {
       case 0x18F00400: value = msg.data[3]; break;
     }
 
-    // Documento com campos unificados (estrutura achatada)
+    // Obtém o tempo atual
+    unsigned long currentTime = millis();
+    
+    // Verifica se é hora de fazer um envio forçado
+    bool forceSend = false;
+    auto lastForced = lastForcedSendTime.find(msg.id);
+    if (lastForced == lastForcedSendTime.end() || 
+        (currentTime - lastForced->second) >= FORCE_SEND_INTERVAL) {
+      forceSend = true;
+      lastForcedSendTime[msg.id] = currentTime;
+      Serial.printf("⏰ Envio forçado por tempo: ID=0x%08lX valor=%d\n", msg.id, value);
+    }
+
+    // Verifica se o valor é diferente do último enviado para este tipo de mensagem
+    auto lastValue = lastSentValues.find(msg.id);
+    if (!forceSend && lastValue != lastSentValues.end() && lastValue->second == value) {
+      // Valor é igual ao último enviado e não é envio forçado, descarta a mensagem
+      Serial.printf("📝 Mensagem descartada (valor igual ao anterior): ID=0x%08lX valor=%d\n", 
+                    msg.id, value);
+      continue;
+    }
+
+    // Atualiza o último valor enviado para este tipo de mensagem
+    lastSentValues[msg.id] = value;
+
+    // Documento com campos unificados (timestamp como tipo timestamp; value como number)
     Document<Values::Value> bodyDoc;
     bodyDoc.add("user_id", Values::Value(Values::StringValue(user_id)));
     bodyDoc.add("machine_id", Values::Value(Values::StringValue(machine_id)));
-    bodyDoc.add("timestamp", Values::Value(Values::StringValue(getTimestamp())));
-    bodyDoc.add("value", Values::Value(Values::StringValue(String(value))));
+    // timestamp -> TimestampValue (tipo timestamp no Firestore)
+    bodyDoc.add("timestamp", Values::Value(Values::TimestampValue(getTimestamp())));
+    // value -> Number (inteiro). Para valores fracionários use DoubleValue.
+    bodyDoc.add("value", Values::Value(Values::IntegerValue((int64_t)value)));
 
     // Cria o parent padrão (não mexe no app nem autenticação)
     Firestore::Parent parent(FIREBASE_PROJECT_ID, "(default)");
