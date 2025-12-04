@@ -5,8 +5,11 @@
 #include <WiFi.h>
 #include <ArduinoJson.h>
 #include <WiFiClientSecure.h>
+#include <ctype.h>
+#include <stdio.h>
 #define ENABLE_SERVICE_AUTH
 #define ENABLE_FIRESTORE
+#define ENABLE_FIRESTORE_QUERY
 #include "wifi_config.h"
 #include <FirebaseClient.h>
 #include "ExampleFunctions.h"
@@ -14,6 +17,18 @@
 #include <Fire_Base.h>
 #include <FirebaseJson.h>
 #include <map>
+#include <esp_heap_caps.h>
+
+// SLIP protocol special bytes
+#define SLIP_END      0xC0
+#define SLIP_ESC      0xDB
+#define SLIP_ESC_END  0xDC
+#define SLIP_ESC_ESC  0xDD
+
+// ==== UART E220 ====
+#define LORA_UART  Serial1
+#define LORA_TX_PIN 16
+#define LORA_RX_PIN 17
 
 // ===================================================================
 // Cache para último valor enviado por tipo de mensagem
@@ -59,17 +74,201 @@ Firestore::Documents Documents;
 
 AsyncResult firestoreResult;
 
+// Mutex para proteger acesso ao cliente Firestore / aClient
+static SemaphoreHandle_t firebaseLock = NULL;
 
-// ==== UART E220 ====
-#define LORA_UART  Serial1
-#define LORA_TX_PIN 16
-#define LORA_RX_PIN 17
+// Operacao ID global: será obtido no setup a partir da coleção `fuel_main`
+// se existir o maior operacaoId, usamos +1; caso contrário começa em 1.
+static uint32_t currentOperacaoId = 1;
 
-// ==== SLIP ====
-static const uint8_t SLIP_END     = 0xC0;
-static const uint8_t SLIP_ESC     = 0xDB;
-static const uint8_t SLIP_ESC_END = 0xDC;
-static const uint8_t SLIP_ESC_ESC = 0xDD;
+// Converte uma string ISO8601 do tipo "YYYY-MM-DDTHH:MM:SS[.frac]Z" para epoch (UTC)
+// Retorna (time_t)-1 em caso de falha
+static time_t iso8601_to_epoch_utc(const char *s) {
+  if (!s) return (time_t)-1;
+  int year, month, day, hour, minute, second;
+  // aceita frações opcionais (ex: .123456) e assume terminador 'Z' ou fim
+  if (sscanf(s, "%4d-%2d-%2dT%2d:%2d:%2d", &year, &month, &day, &hour, &minute, &second) < 6) return (time_t)-1;
+
+  long y = year;
+  unsigned m = (unsigned) month;
+  unsigned d = (unsigned) day;
+
+  // days_from_civil algorithm (Howard Hinnant)
+  y -= m <= 2;
+  long era = (y >= 0 ? y : y - 399) / 400;
+  unsigned yoe = (unsigned)(y - era * 400);             // [0, 399]
+  unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1; // [0, 365]
+  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+  long days = era * 146097 + (long)doe - 719468; // days since epoch
+
+  long long epoch = (long long)days * 86400LL + (long long)hour * 3600LL + (long long)minute * 60LL + (long long)second;
+  return (time_t) epoch;
+}
+
+// Tenta obter o maior operacaoId existente na coleção `fuel_main` e
+// atualiza `currentOperacaoId` para (maior + 1) ou 1 se não existir.
+static void initOperacaoIdFromFirestore()
+{
+  if (!app.ready()) {
+    Serial.println("⚠️ app não pronto para consulta operacaoId");
+    return;
+  }
+
+  Firestore::Parent parent(FIREBASE_PROJECT_ID, "(default)");
+
+  // Monta a query estruturada: from fuel_main, order by operacaoId desc, limit 1
+  StructuredQuery query;
+  query.from(CollectionSelector("fuel_main", false));
+
+  // Ordena por operacaoId desc
+  Order order;
+  order.field(FieldReference("operacaoId"));
+  order.direction(FilterSort::DESCENDING);
+  query.orderBy(order);
+
+  query.limit(1);
+
+  QueryOptions queryOptions;
+  queryOptions.structuredQuery(query);
+
+  Serial.println("🔎 Consultando Firestore para obter último operacaoId (fuel_main)...");
+
+  // Protege a chamada ao cliente Firestore
+  if (firebaseLock) xSemaphoreTake(firebaseLock, portMAX_DELAY);
+  String payload = Documents.runQuery(aClient, parent, String(""), queryOptions);
+  if (firebaseLock) xSemaphoreGive(firebaseLock);
+
+  if (aClient.lastError().code() != 0) {
+    Firebase.printf("⚠️ Erro ao consultar operacaoId: %s (code %d)\n", aClient.lastError().message().c_str(), aClient.lastError().code());
+    // mantém currentOperacaoId = 1 (default)
+    queryOptions.clear();
+    return;
+  }
+
+  // Debug: mostra payload retornado pela query para inspecionar formato
+  Serial.printf("🔍 runQuery payload length=%u\n", (unsigned)payload.length());
+  if (payload.length() > 0) {
+    Serial.println("🔍 runQuery payload:\n--------------------");
+    Serial.println(payload);
+    Serial.println("--------------------");
+  }
+
+  // Parse simples sem usar ArduinoJson
+  uint32_t found = 0;
+  String lastTimestamp;
+  bool timestampFound = false;
+
+  if (payload.length() > 0) {
+    const char *p = payload.c_str();
+
+    // operacaoId
+    const char *pos = strstr(p, "operacaoId");
+    if (pos) {
+      const char *intPos = strstr(pos, "integerValue");
+      const char *strPos = strstr(pos, "stringValue");
+      const char *valPos = intPos ? intPos : strPos;
+      if (valPos) {
+        const char *quote = strchr(valPos, '"');
+        if (quote) {
+          quote++;
+          const char *endq = strchr(quote, '"');
+          if (endq && endq > quote) {
+            size_t len = (size_t)(endq - quote);
+            if (len > 0 && len < 32) {
+              char buf[32];
+              memcpy(buf, quote, len);
+              buf[len] = '\0';
+              found = (uint32_t) atol(buf);
+            }
+          }
+        }
+      }
+      // fallback numérico
+      if (found == 0) {
+        const char *scan = pos;
+        const char *endScan = p + payload.length();
+        const int MAX_WIN = 512;
+        if ((int)(endScan - scan) > MAX_WIN) endScan = scan + MAX_WIN;
+        while (scan < endScan) {
+          if ((*scan >= '0' && *scan <= '9') || (*scan == '-' && (scan+1) < endScan && (*(scan+1) >= '0' && *(scan+1) <= '9'))) {
+            const char *s = scan;
+            if (*s == '-') s++;
+            const char *e = s;
+            while (e < endScan && *e >= '0' && *e <= '9') e++;
+            size_t l = (size_t)(e - s);
+            if (l > 0 && l < 32) {
+              char buf2[32];
+              memcpy(buf2, s, l);
+              buf2[l] = '\0';
+              found = (uint32_t) atol(buf2);
+              break;
+            }
+          }
+          scan++;
+        }
+        if (found) Serial.printf("🔎 operacaoId encontrado via fallback: %u\n", found);
+      }
+    }
+
+    // timestampValue (se presente)
+    const char *tpos = strstr(p, "timestamp");
+    if (tpos) {
+      const char *tv = strstr(tpos, "timestampValue");
+      if (tv) {
+        const char *q1 = strchr(tv, '\"');
+        if (q1) {
+          const char *q2 = strchr(q1 + 1, '\"');
+          if (q2 && q2 > q1 + 1) {
+            size_t tlen = (size_t)(q2 - (q1 + 1));
+            if (tlen > 0 && tlen < 64) {
+              char tbuf[64];
+              memcpy(tbuf, q1 + 1, tlen);
+              tbuf[tlen] = '\0';
+              lastTimestamp = String(tbuf);
+              timestampFound = true;
+              Serial.printf("🔎 timestamp do último doc: %s\n", tbuf);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Decide operacaoId
+  if (found == 0) {
+    currentOperacaoId = 1;
+    Serial.println("✅ nenhum operacaoId encontrado — usando 1");
+  } else {
+    if (!timestampFound) {
+      currentOperacaoId = found + 1;
+      Serial.printf("⚠️ timestamp não encontrado — incrementando operacaoId para: %u (found=%u)\n", currentOperacaoId, found);
+    } else {
+      time_t ts = iso8601_to_epoch_utc(lastTimestamp.c_str());
+      time_t now = time(NULL);
+      if (now < 100000) {
+        currentOperacaoId = found + 1;
+        Serial.println("⚠️ relógio local não sincronizado — usando comportamento padrão (found+1)");
+      } else if (ts == (time_t)-1) {
+        currentOperacaoId = found + 1;
+        Serial.println("⚠️ falha ao parsear timestamp — incrementando operacaoId");
+      } else {
+        double diff = difftime(now, ts);
+        Serial.printf("🔎 diferença entre agora e timestamp último doc: %.0f segundos\n", diff);
+        if (diff <= 600.0) {
+          currentOperacaoId = found;
+          Serial.printf("✅ último registro dentro de 5min — mantendo operacaoId=%u\n", currentOperacaoId);
+        } else {
+          currentOperacaoId = found + 1;
+          Serial.printf("✅ último registro >5min — incrementando operacaoId para: %u\n", currentOperacaoId);
+        }
+      }
+    }
+  }
+
+  Serial.printf("(debug) operacaoId inicial definido: %u (found=%u)\n", currentOperacaoId, found);
+
+  queryOptions.clear();
+}
 
 #define RX_SLIP_BUF  256   // buffer do quadro codificado
 #define RX_RAW_BUF    64   // payload decodificado (16 bytes típicos; 64 é folgado)
@@ -85,7 +284,6 @@ typedef struct {
 } CanMessage;
 
 static QueueHandle_t canQueue = NULL;
-
 LoRa_E22 e22ttl(&LORA_UART);
 
 static void asyncCB(AsyncResult &r) {
@@ -262,7 +460,7 @@ void sender_task(void *pvParameters) {
     // Atualiza o último valor enviado para este tipo de mensagem
     lastSentValues[msg.id] = value;
 
-    // Documento com campos unificados (timestamp como tipo timestamp; value como number)
+  // Documento com campos unificados (timestamp como tipo timestamp; value como number)
     Document<Values::Value> bodyDoc;
     bodyDoc.add("user_id", Values::Value(Values::StringValue(user_id)));
     bodyDoc.add("machine_id", Values::Value(Values::StringValue(machine_id)));
@@ -270,6 +468,17 @@ void sender_task(void *pvParameters) {
     bodyDoc.add("timestamp", Values::Value(Values::TimestampValue(getTimestamp())));
     // value -> Number (inteiro). Para valores fracionários use DoubleValue.
     bodyDoc.add("value", Values::Value(Values::IntegerValue((int64_t)value)));
+
+  // Adiciona o operacaoId conforme solicitado pelo usuário
+  // Usa currentOperacaoId inicializado em setup; todos os envios atuais
+  // usarão o mesmo operacaoId
+  bodyDoc.add("operacaoId", Values::Value(Values::IntegerValue((int64_t)currentOperacaoId)));
+
+    // Verificação rápida de integridade do heap ANTES do envio
+    if (!heap_caps_check_integrity_all(true)) {
+      Serial.println("🔥 Heap corrupt antes do envio detectado!");
+    }
+    Serial.printf("🏷️ free heap antes envio: %u\n", heap_caps_get_free_size(MALLOC_CAP_DEFAULT));
 
     // Cria o parent padrão (não mexe no app nem autenticação)
     Firestore::Parent parent(FIREBASE_PROJECT_ID, "(default)");
@@ -280,10 +489,19 @@ void sender_task(void *pvParameters) {
     String documentPath = collection;
 
     // Cria documento (auto ID)
+    // Protege o createDocument para evitar concorrência com app.loop()
+    if (firebaseLock) xSemaphoreTake(firebaseLock, portMAX_DELAY);
     String resp = Documents.createDocument(aClient, parent, documentPath, mask, bodyDoc);
+    if (firebaseLock) xSemaphoreGive(firebaseLock);
 
     Serial.printf("📤 Enviado para Firestore (%s): user=%s machine=%s value=%d resp=%s\n",
                   collection.c_str(), user_id.c_str(), machine_id.c_str(), value, resp.c_str());
+
+    // Verificação de integridade do heap APÓS o envio
+    Serial.printf("🏷️ free heap depois envio: %u\n", heap_caps_get_free_size(MALLOC_CAP_DEFAULT));
+    if (!heap_caps_check_integrity_all(true)) {
+      Serial.println("🔥 Heap corrupt detectado logo após envio!");
+    }
   }
 }
 
@@ -294,6 +512,12 @@ void lora_receive_task(void*) {
 
   // buffer não fica mais na stack
   static uint8_t raw[RX_RAW_BUF];
+
+  // Se true, estamos descartando bytes até encontrar SLIP_END para re-sincronizar
+  static bool discard_until_end = false;
+  // Debounce para logs de overflow (ms)
+  static unsigned long lastOverflowLog = 0;
+  const unsigned long OVERFLOW_LOG_INTERVAL = 2000;
 
   for (;;) {
     while (LORA_UART.available()) {
@@ -399,6 +623,9 @@ void setup_firebase() {
 
   app.getApp<Firestore::Documents>(Documents);
 
+  // Inicializa currentOperacaoId consultando a coleção `fuel_main`
+  initOperacaoIdFromFirestore();
+
   Serial.println("✅ Firestore pronto!");
 }
 
@@ -406,6 +633,10 @@ void setup() {
   Serial.begin(9600);
   Serial.println("🔧 ESP32 aguardando quadros SLIP...");
   connect_wifi(); 
+  // Cria mutex para sincronizar acessos ao cliente Firestore
+  firebaseLock = xSemaphoreCreateMutex();
+  if (!firebaseLock) Serial.println("❌ Falha ao criar firebaseLock");
+
   setup_firebase();
   setup_lora();
   //configTime(-10800, 0, "a.st1.ntp.br", "b.st1.ntp.br", "pool.ntp.org");
@@ -442,10 +673,24 @@ void setup() {
 
   // Task de envio (consome a fila e manda para Firebase)
   xTaskCreatePinnedToCore(sender_task, "Sender", 10240, NULL, 1, NULL, 1);
+
+  // Mensagem de teste removida (não enfilejar automaticamente em produção)
 }
 
 
 void loop() {
-  app.loop();
+  // Tenta executar app.loop() protegendo com o mesmo mutex para evitar
+  // concorrência com tarefas que chamam o cliente Firestore.
+  if (firebaseLock) {
+    if (xSemaphoreTake(firebaseLock, pdMS_TO_TICKS(10)) == pdTRUE) {
+      app.loop();
+      xSemaphoreGive(firebaseLock);
+    } else {
+      // mutex ocupado por sender_task; aguarda brevemente
+      delay(1);
+    }
+  } else {
+    app.loop();
+  }
 }
 
