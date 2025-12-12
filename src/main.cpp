@@ -35,7 +35,7 @@
 // ===================================================================
 std::map<uint32_t, int> lastSentValues;
 std::map<uint32_t, unsigned long> lastForcedSendTime;  // Tempo do último envio forçado por ID
-const unsigned long FORCE_SEND_INTERVAL = 30000;  // 30 segundos em milissegundos
+const unsigned long FORCE_SEND_INTERVAL = 60000;  // 60 segundos em milissegundos
 
 // ===================================================================
 // Declarações das Funções (Protótipos)
@@ -77,7 +77,7 @@ AsyncResult firestoreResult;
 // Mutex para proteger acesso ao cliente Firestore / aClient
 static SemaphoreHandle_t firebaseLock = NULL;
 
-// Operacao ID global: será obtido no setup a partir da coleção `fuel_main`
+// Operacao ID global: será obtido no setup a partir da coleção `operacaoDia`
 // se existir o maior operacaoId, usamos +1; caso contrário começa em 1.
 static uint32_t currentOperacaoId = 1;
 
@@ -105,6 +105,42 @@ static time_t iso8601_to_epoch_utc(const char *s) {
   return (time_t) epoch;
 }
 
+// Sanitiza timestamps lidos da base antes de criar Values::TimestampValue
+// Garante que a string termine com 'Z' (UTC) ou contenha um offset (+/-HH:MM).
+// Também converte espaços em 'T' quando necessário.
+static String sanitize_firestore_timestamp(const String &in) {
+  String s = in;
+  s.trim();
+  if (s.length() == 0) return s;
+
+  // Se já termina com Z, está ok
+  if (s.endsWith("Z")) return s;
+
+  // Se contém '+' depois do 'T' assume que tem offset
+  int tpos = s.indexOf('T');
+  if (tpos >= 0) {
+    if (s.indexOf('+', tpos) != -1) return s;
+    // Se existe um '-' após a parte da data (ex: timezone -03:00), considera offset
+    int lastMinus = s.lastIndexOf('-');
+    if (lastMinus > tpos + 7) return s;
+  } else {
+    // alguns registros podem usar espaço ' ' em vez de 'T' (ex: "YYYY-MM-DD HH:MM:SS").
+    int sp = s.indexOf(' ');
+    if (sp > 0) {
+      s.setCharAt(sp, 'T');
+      // cai para adicionar Z abaixo se não houver timezone
+    }
+  }
+
+  // Se tiver um '+' em qualquer lugar (ex: +00:00) aceita
+  if (s.indexOf('+') != -1) return s;
+
+  // Casos restantes: adiciona 'Z' para marcar UTC
+  s += 'Z';
+  return s;
+}
+
+
 // Tenta obter o maior operacaoId existente na coleção `fuel_main` e
 // atualiza `currentOperacaoId` para (maior + 1) ou 1 se não existir.
 static void initOperacaoIdFromFirestore()
@@ -116,9 +152,9 @@ static void initOperacaoIdFromFirestore()
 
   Firestore::Parent parent(FIREBASE_PROJECT_ID, "(default)");
 
-  // Monta a query estruturada: from fuel_main, order by operacaoId desc, limit 1
+  // Monta a query estruturada: from operacaoDia, order by operacaoId desc, limit 1
   StructuredQuery query;
-  query.from(CollectionSelector("fuel_main", false));
+  query.from(CollectionSelector("operacaoDia", false));
 
   // Ordena por operacaoId desc
   Order order;
@@ -210,14 +246,14 @@ static void initOperacaoIdFromFirestore()
       }
     }
 
-    // timestampValue (se presente)
-    const char *tpos = strstr(p, "timestamp");
-    if (tpos) {
-      const char *tv = strstr(tpos, "timestampValue");
-      if (tv) {
-        const char *q1 = strchr(tv, '\"');
+    // timestampValue (se presente) - procura de forma robusta
+    const char *tv = strstr(p, "timestampValue");
+    if (tv) {
+      const char *colon = strchr(tv, ':');
+      if (colon) {
+        const char *q1 = strchr(colon, '"');
         if (q1) {
-          const char *q2 = strchr(q1 + 1, '\"');
+          const char *q2 = strchr(q1 + 1, '"');
           if (q2 && q2 > q1 + 1) {
             size_t tlen = (size_t)(q2 - (q1 + 1));
             if (tlen > 0 && tlen < 64) {
@@ -243,6 +279,8 @@ static void initOperacaoIdFromFirestore()
       currentOperacaoId = found + 1;
       Serial.printf("⚠️ timestamp não encontrado — incrementando operacaoId para: %u (found=%u)\n", currentOperacaoId, found);
     } else {
+      // Sanitiza timestamp retornado pelo Firestore caso falte o 'Z' ou offset
+      lastTimestamp = sanitize_firestore_timestamp(lastTimestamp);
       time_t ts = iso8601_to_epoch_utc(lastTimestamp.c_str());
       time_t now = time(NULL);
       if (now < 100000) {
@@ -622,8 +660,7 @@ void setup_firebase() {
   }
 
   app.getApp<Firestore::Documents>(Documents);
-
-  // Inicializa currentOperacaoId consultando a coleção `fuel_main`
+  // Inicializa currentOperacaoId consultando a coleção `operacaoDia`
   initOperacaoIdFromFirestore();
 
   Serial.println("✅ Firestore pronto!");
